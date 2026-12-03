@@ -61,6 +61,10 @@ jobs:
       - name: Install Nix on legacy Intel macOS
         if: matrix.os == 'macos-15-intel'
         uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          # Newer Nix releases no longer provide Intel macOS binaries.
+          install_url: https://releases.nixos.org/nix/nix-2.24.6/install
+          install_sha256: 9f4535a9e90ab72874cf20ee1f9d41a130b16a56519dc3eec729540fcc78316f
 
       - name: Install legacy Intel macOS Emacs
         if: matrix.os == 'macos-15-intel'
