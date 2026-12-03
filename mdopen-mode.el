@@ -1,5 +1,7 @@
 ;;; mdopen-mode.el --- Instant Markdown preview using mdopen.   -*- lexical-binding: t; -*-
 
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
 ;; Author: jcook3701
 ;; Homepage: https://github.com/jcook3701/mdopen-mode
 ;; Version: 1.0.0
