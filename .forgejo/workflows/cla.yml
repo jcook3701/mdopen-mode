@@ -1,0 +1,86 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, Jared W. Cook
+# SPDX-License-Identifier: AGPL-3.0-or-later
+---
+# Forgejo-native CLA check: the same rule as the GitHub CLA Assistant workflow.
+# Every commit in the pull request needs a known author who is on the repository's
+# CLA allowlist (.github/workflows/cla.yml `allowlist:`) or has signed
+# (cla/v2/signatures.json on the cla-signatures branch). Local Forgejo accounts
+# and commit emails map to their GitHub logins below (as GitHub links emails to accounts). Read-only; uses only the automatic job token.
+name: "cla"
+
+on:
+  pull_request:
+    branches: ["develop", "main"]
+
+permissions:
+  contents: "read"
+  pull-requests: "read"
+
+jobs:
+  cla:
+    runs-on: "cookscodeinc-native-ci-bootstrap"
+    container:
+      image: "cookscodeinc/ci-python311:8b75d80eb53e-jq171"
+    timeout-minutes: 5
+    steps:
+      - name: "Check every commit author against the CLA allowlist and signatures"
+        env:
+          JOB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
+          REPOSITORY: "${{ github.repository }}"
+          PR_NUMBER: "${{ github.event.pull_request.number }}"
+          BASE_REF: "${{ github.event.pull_request.base.ref }}"
+        run: |
+          python3 -I - <<'PY'
+          import base64, json, os, re, sys, urllib.error, urllib.request
+
+          API = "http://192.168.253.65:13300/api/v1/repos/" + os.environ["REPOSITORY"]
+          LOCAL_TO_GITHUB = {"jcook": "jcook3701", "cookscodeinc-local-agent": "cookscodeinc-bot"}
+          EMAIL_TO_GITHUB = {"jcook3701+github@gmail.com": "jcook3701", "cookscodeinc+github@gmail.com": "cookscodeinc-bot"}
+          DEFAULT_ALLOWLIST = {"jcook3701", "cookscodeinc-bot"}
+
+          def get(path):
+              request = urllib.request.Request(API + path, headers={"Authorization": "token " + os.environ["JOB_TOKEN"]})
+              try:
+                  with urllib.request.urlopen(request, timeout=20) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as error:
+                  if error.code == 404:
+                      return None
+                  raise
+
+          def text(path, ref):
+              item = get(f"/contents/{path}?ref={ref}")
+              return base64.b64decode(item["content"]).decode() if item and item.get("content") else None
+
+          number = os.environ["PR_NUMBER"]
+          if not re.fullmatch(r"[1-9][0-9]*", number):
+              sys.exit("CLA check needs a pull request number")
+          commits = get(f"/pulls/{number}/commits?limit=100") or []
+          if not 1 <= len(commits) <= 100:
+              sys.exit("CLA verification requires a pull request with 1 to 100 commits.")
+
+          allowlist = set(DEFAULT_ALLOWLIST)
+          workflow = text(".github/workflows/cla.yml", os.environ["BASE_REF"])
+          if workflow and (match := re.search(r'^\s*allowlist:\s*"?([^"\n]+)"?', workflow, re.M)):
+              allowlist = {name.strip() for name in match.group(1).split(",") if name.strip()}
+          signatures = text("cla/v2/signatures.json", "cla-signatures")
+          signed = set()
+          if signatures:
+              signed = {entry.get("name") for entry in json.loads(signatures).get("signedContributors", [])}
+
+          missing = []
+          for commit in commits:
+              author = commit.get("author") or {}
+              login = author.get("login") or author.get("username")
+              email = commit["commit"]["author"]["email"].lower()
+              github = LOCAL_TO_GITHUB.get(login, login) if login else EMAIL_TO_GITHUB.get(email)
+              if not github and (match := re.fullmatch(r"(?:\d+\+)?([a-z0-9-]+(?:\[bot\])?)@users\.noreply\.github\.com", email)):
+                  github = match.group(1)
+              if not github or (github not in allowlist and github not in signed):
+                  missing.append(f"{commit['sha'][:10]} {commit['commit']['author']['email']} -> {github or 'no account'}")
+          print(f"{len(commits)} commit(s); allowlist={sorted(allowlist)}; signed={len(signed)}")
+          if missing:
+              print("Commits without a CLA:", *missing, sep="\n  ")
+              sys.exit(1)
+          print("CLA: every commit author is covered.")
+          PY

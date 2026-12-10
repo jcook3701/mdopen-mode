@@ -1,0 +1,81 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, Jared W. Cook
+# SPDX-License-Identifier: AGPL-3.0-or-later
+---
+# Forgejo-native quality check on the isolated local CI runner (the standard workflow, design section 10).
+# The job reaches only the local Forgejo relay and, for package installs, the allowlisted CI package proxy
+# (official package archives only, over https). Uses only the automatic read-only job token.
+# Repository-specific steps live behind two Makefile targets: `make CI=1 install` and `make CI=1 test`.
+name: "native-quality"
+
+on:
+  push:
+    branches: ["feat-*"]
+  pull_request:
+    branches: ["develop"]
+
+permissions:
+  contents: "read"
+
+jobs:
+  quality:
+    runs-on: "cookscodeinc-native-ci-bootstrap"
+    container:
+      image: "cookscodeinc/ci-python311:8b75d80eb53e-jq171-node24-ruby33-rust1100-actionlint1712-hadolint2151-gitcliff2142"
+    timeout-minutes: 30
+    steps:
+      - name: "Confirm the job has no internet access"
+        run: |
+          python3 -I - <<'PY'
+          import socket, sys
+          try:
+              socket.create_connection(("pypi.org", 443), timeout=5).close()
+          except OSError as error:
+              print("internet egress blocked:", type(error).__name__)
+              sys.exit(0)
+          sys.exit("internet is reachable from the CI job")
+          PY
+
+      - name: "Check out the exact commit from local Forgejo"
+        env:
+          JOB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
+          EXPECTED_SHA: "${{ github.event.pull_request.head.sha || github.sha }}"
+          SOURCE_REF: "${{ github.event.pull_request.head.ref || github.ref_name }}"
+          REPOSITORY: "${{ github.repository }}"
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$JOB_TOKEN" | base64 -w0)"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.extraHeader"
+          export GIT_CONFIG_VALUE_0="Authorization: Basic ${auth}"
+          git init -q src
+          cd src
+          git fetch -q --no-tags --depth=1 \
+            "http://192.168.253.65:13300/${REPOSITORY}.git" "refs/heads/${SOURCE_REF}"
+          test "$(git rev-parse FETCH_HEAD)" = "$EXPECTED_SHA"
+          git checkout -q --detach FETCH_HEAD
+          git log -1 --format='checked out %H'
+
+      - name: "Install dependencies through the package proxy, then run the tests"
+        working-directory: "src"
+        env:
+          HTTPS_PROXY: "http://192.168.253.65:3128"
+          HTTP_PROXY: "http://192.168.253.65:3128"
+          https_proxy: "http://192.168.253.65:3128"
+          http_proxy: "http://192.168.253.65:3128"
+          NO_PROXY: "localhost,127.0.0.1,::1,192.168.253.65"
+          no_proxy: "localhost,127.0.0.1,::1,192.168.253.65"
+          NODE_USE_ENV_PROXY: "1"
+          PIP_DISABLE_PIP_VERSION_CHECK: "1"
+          DEBIAN_FRONTEND: "noninteractive"
+        run: |
+          set -euo pipefail
+          # install runs as root, like a provisioning step: it may add system packages from the signed apt
+          # archives (https only) as well as language packages.
+          make CI=1 install
+          # The tests run as a throwaway unprivileged account, exactly like a developer workstation.
+          useradd --create-home --uid 10001 --shell /bin/bash ci
+          chown -R ci:ci .
+          runuser -u ci -- env HOME=/home/ci PATH="$PATH" PWD="$PWD" \
+            HTTPS_PROXY="$HTTPS_PROXY" HTTP_PROXY="$HTTP_PROXY" https_proxy="$https_proxy" http_proxy="$http_proxy" \
+            NO_PROXY="$NO_PROXY" no_proxy="$no_proxy" NODE_USE_ENV_PROXY=1 PIP_DISABLE_PIP_VERSION_CHECK=1 \
+            make CI=1 test
